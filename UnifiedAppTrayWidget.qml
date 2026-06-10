@@ -1,6 +1,8 @@
 import QtQuick
 import QtQuick.Effects
 import Quickshell
+import Quickshell.Hyprland
+import Quickshell.Wayland
 import Quickshell.Io
 import Quickshell.Services.SystemTray
 import Quickshell.Widgets
@@ -20,6 +22,26 @@ PluginComponent {
     property var trayPidMap: ({})
     property var trayNameMap: ({})
     property var hoveredItem: null
+    property bool isAutoHideBar: false
+    readonly property bool isAtBottom: root.axis?.edge === "bottom"
+    readonly property real minTooltipY: {
+        if (!parentScreen || !root.isVertical) {
+            return 0;
+        }
+
+        if (root.isAutoHideBar) {
+            return 0;
+        }
+
+        if (parentScreen.y > 0) {
+            const estimatedTopBarHeight = barThickness + barSpacing;
+            return estimatedTopBarHeight;
+        }
+
+        return 0;
+    }
+    property bool menuOpen: false
+    property var currentTrayMenu: null
 
     readonly property real itemSize: Theme.barIconSize(root.barThickness, undefined, root.barConfig?.maximizeWidgetIcons, root.barConfig?.iconScale) + 6
     readonly property var hiddenTrayIds: {
@@ -27,11 +49,16 @@ PluginComponent {
         return envValue ? envValue.split(",").map(id => id.trim().toLowerCase()) : [];
     }
     readonly property var allTrayItems: {
-        if (!hiddenTrayIds.length)
-            return SystemTray.items.values;
-        return SystemTray.items.values.filter(item => {
+        SessionData.hiddenTrayIds;
+        const items = SystemTray.items.values || [];
+        if (!hiddenTrayIds.length) {
+            return items.filter(item => !SessionData.isHiddenTrayId(root.getTrayItemKey(item)));
+        }
+        return items.filter(item => {
             const itemId = item?.id || "";
-            return !hiddenTrayIds.includes(itemId.toLowerCase());
+            if (hiddenTrayIds.includes(itemId.toLowerCase()))
+                return false;
+            return !SessionData.isHiddenTrayId(root.getTrayItemKey(item));
         });
     }
     readonly property var sortedToplevels: {
@@ -273,15 +300,19 @@ PluginComponent {
                 id: mouseArea
                 anchors.fill: parent
                 hoverEnabled: true
-                acceptedButtons: Qt.LeftButton
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
 
                 onPressed: mouse => {
                     itemRipple.trigger(mouse.x, mouse.y);
                 }
 
-                onClicked: {
-                    root.activateUnifiedItem(entry);
+                onClicked: mouse => {
+                    if (mouse.button === Qt.LeftButton) {
+                        root.activateUnifiedItem(entry);
+                    } else if (mouse.button === Qt.RightButton) {
+                        root.openContextMenu(entry, mouseArea, mouse, visualContent);
+                    }
                 }
 
                 onEntered: {
@@ -303,6 +334,888 @@ PluginComponent {
         id: tooltipLoader
         active: false
         sourceComponent: DankTooltip {}
+    }
+
+    Loader {
+        id: windowContextMenuLoader
+        active: false
+        sourceComponent: PanelWindow {
+            id: contextMenuWindow
+
+            WindowBlur {
+                targetWindow: contextMenuWindow
+                blurX: contextMenuRect.x
+                blurY: contextMenuRect.y
+                blurWidth: contextMenuWindow.isVisible ? contextMenuRect.width : 0
+                blurHeight: contextMenuWindow.isVisible ? contextMenuRect.height : 0
+                blurRadius: Theme.cornerRadius
+            }
+
+            property var currentWindow: null
+            property bool isVisible: false
+            property point anchorPos: Qt.point(0, 0)
+            property bool isVertical: false
+            property string edge: "top"
+
+            // New properties for bar context
+            property int triggerBarPosition: (SettingsData.barConfigs[0]?.position ?? SettingsData.Position.Top)
+            property real triggerBarThickness: 0
+            property real triggerBarSpacing: 0
+            property var triggerBarConfig: null
+
+            readonly property real effectiveBarThickness: {
+                if (triggerBarThickness > 0 && triggerBarSpacing > 0) {
+                    return triggerBarThickness + triggerBarSpacing;
+                }
+                return Math.max(26 + (barConfig?.innerPadding ?? 4) * 0.6, Theme.barHeight - 4 - (8 - (barConfig?.innerPadding ?? 4))) + (barConfig?.spacing ?? 4);
+            }
+
+            property var barBounds: {
+                if (!contextMenuWindow.screen || !triggerBarConfig) {
+                    return {
+                        "x": 0,
+                        "y": 0,
+                        "width": 0,
+                        "height": 0,
+                        "wingSize": 0
+                    };
+                }
+                return SettingsData.getBarBounds(contextMenuWindow.screen, effectiveBarThickness, triggerBarPosition, triggerBarConfig);
+            }
+
+            property real barY: barBounds.y
+
+            function showAt(x, y, vertical, barEdge) {
+                screen = root.parentScreen;
+                anchorPos = Qt.point(x, y);
+                isVertical = vertical ?? false;
+                edge = barEdge ?? "top";
+                isVisible = true;
+                visible = true;
+
+                if (screen) {
+                    TrayMenuManager.registerMenu(screen.name, contextMenuWindow);
+                }
+            }
+
+            function close() {
+                isVisible = false;
+                visible = false;
+                windowContextMenuLoader.active = false;
+
+                if (screen) {
+                    TrayMenuManager.unregisterMenu(screen.name);
+                }
+            }
+
+            implicitWidth: 100
+            implicitHeight: 40
+            visible: false
+            color: "transparent"
+
+            WlrLayershell.layer: WlrLayershell.Overlay
+            WlrLayershell.exclusiveZone: -1
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+
+            anchors {
+                top: true
+                left: true
+                right: true
+                bottom: true
+            }
+
+            Component.onDestruction: {
+                if (screen) {
+                    TrayMenuManager.unregisterMenu(screen.name);
+                }
+            }
+
+            Connections {
+                target: PopoutManager
+                function onPopoutOpening() {
+                    contextMenuWindow.close();
+                }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                onClicked: contextMenuWindow.close()
+            }
+
+            Rectangle {
+                id: contextMenuRect
+                x: {
+                    if (contextMenuWindow.isVertical) {
+                        if (contextMenuWindow.edge === "left") {
+                            return Math.min(contextMenuWindow.width - width - 10, contextMenuWindow.anchorPos.x);
+                        } else {
+                            return Math.max(10, contextMenuWindow.anchorPos.x - width);
+                        }
+                    } else {
+                        const left = 10;
+                        const right = contextMenuWindow.width - width - 10;
+                        const want = contextMenuWindow.anchorPos.x - width / 2;
+                        return Math.max(left, Math.min(right, want));
+                    }
+                }
+                y: {
+                    if (contextMenuWindow.isVertical) {
+                        const top = Math.max(barY, 10);
+                        const bottom = contextMenuWindow.height - height - 10;
+                        const want = contextMenuWindow.anchorPos.y - height / 2;
+                        return Math.max(top, Math.min(bottom, want));
+                    } else {
+                        return contextMenuWindow.anchorPos.y;
+                    }
+                }
+                width: 100
+                height: 32
+                color: Theme.withAlpha(Theme.surfaceContainer, Theme.popupTransparency)
+                radius: Theme.cornerRadius
+                border.width: BlurService.enabled ? BlurService.borderWidth : 1
+                border.color: BlurService.enabled ? BlurService.borderColor : Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.12)
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: parent.radius
+                    color: closeMouseArea.containsMouse ? BlurService.hoverColor(Theme.widgetBaseHoverColor) : "transparent"
+                }
+
+                StyledText {
+                    anchors.centerIn: parent
+                    text: I18n.tr("Close")
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.widgetTextColor
+                }
+
+                MouseArea {
+                    id: closeMouseArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        if (contextMenuWindow.currentWindow) {
+                            contextMenuWindow.currentWindow.close();
+                        }
+                        contextMenuWindow.close();
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
+        id: trayMenuComponent
+
+        Rectangle {
+            id: menuRoot
+
+            property var trayItem: null
+            property var anchorItem: null
+            property var parentScreen: null
+            property bool isAtBottom: false
+            property bool isVertical: false
+            property var axis: null
+            property bool showMenu: false
+            property var menuHandle: null
+
+            ListModel {
+                id: entryStack
+            }
+            function topEntry() {
+                return entryStack.count ? entryStack.get(entryStack.count - 1).handle : null;
+            }
+
+            function showForTrayItem(item, anchor, screen, atBottom, vertical, axisObj) {
+                trayItem = item;
+                anchorItem = anchor;
+                parentScreen = screen;
+                isAtBottom = atBottom;
+                isVertical = vertical;
+                axis = axisObj;
+                menuHandle = item?.menu;
+
+                if (parentScreen) {
+                    for (var i = 0; i < Quickshell.screens.length; i++) {
+                        const s = Quickshell.screens[i];
+                        if (s === parentScreen) {
+                            menuWindow.screen = s;
+                            break;
+                        }
+                    }
+                }
+
+                showMenu = true;
+            }
+
+            function close() {
+                showMenu = false;
+            }
+
+            Connections {
+                target: menuWindow
+                function onVisibleChanged() {
+                    if (menuWindow.visible && parentScreen) {
+                        TrayMenuManager.registerMenu(parentScreen.name, menuRoot);
+                    } else if (!menuWindow.visible && parentScreen) {
+                        TrayMenuManager.unregisterMenu(parentScreen.name);
+                    }
+                }
+            }
+
+            Component.onDestruction: {
+                if (parentScreen) {
+                    TrayMenuManager.unregisterMenu(parentScreen.name);
+                }
+            }
+
+            Connections {
+                target: PopoutManager
+                function onPopoutOpening() {
+                    menuRoot.close();
+                }
+            }
+
+            function closeWithAction() {
+                close();
+            }
+
+            function showSubMenu(entry) {
+                if (!entry || !entry.hasChildren)
+                    return;
+
+                entryStack.append({
+                    handle: entry
+                });
+
+                const h = entry.menu || entry;
+                if (h && typeof h.updateLayout === "function")
+                    h.updateLayout();
+
+                submenuHydrator.menu = h;
+                submenuHydrator.open();
+                Qt.callLater(() => submenuHydrator.close());
+            }
+
+            function goBack() {
+                if (!entryStack.count)
+                    return;
+                entryStack.remove(entryStack.count - 1);
+            }
+
+            width: 0
+            height: 0
+            color: "transparent"
+
+            PanelWindow {
+                id: menuWindow
+
+                WindowBlur {
+                    targetWindow: menuWindow
+                    blurX: trayMenuContainer.x
+                    blurY: trayMenuContainer.y
+                    blurWidth: menuRoot.showMenu ? trayMenuContainer.width : 0
+                    blurHeight: menuRoot.showMenu ? trayMenuContainer.height : 0
+                    blurRadius: Theme.cornerRadius
+                }
+
+                WlrLayershell.namespace: "dms:tray-menu-window"
+                visible: menuRoot.showMenu && (menuRoot.trayItem?.hasMenu ?? false)
+                WlrLayershell.layer: WlrLayershell.Top
+                WlrLayershell.exclusiveZone: -1
+                WlrLayershell.keyboardFocus: {
+                    if (!menuRoot.showMenu)
+                        return WlrKeyboardFocus.None;
+                    if (CompositorService.useHyprlandFocusGrab)
+                        return WlrKeyboardFocus.OnDemand;
+                    return WlrKeyboardFocus.Exclusive;
+                }
+                color: "transparent"
+
+                HyprlandFocusGrab {
+                    windows: [menuWindow]
+                    active: CompositorService.useHyprlandFocusGrab && menuRoot.showMenu
+                }
+
+                anchors {
+                    top: true
+                    left: true
+                    right: true
+                    bottom: true
+                }
+
+                readonly property real dpr: (typeof CompositorService !== "undefined" && CompositorService.getScreenScale) ? CompositorService.getScreenScale(menuWindow.screen) : (screen?.devicePixelRatio || 1)
+                property point anchorPos: Qt.point(screen.width / 2, screen.height / 2)
+
+                property var barBounds: {
+                    if (!menuWindow.screen || !root.barConfig) {
+                        return {
+                            "x": 0,
+                            "y": 0,
+                            "width": 0,
+                            "height": 0,
+                            "wingSize": 0
+                        };
+                    }
+                    const barPosition = root.axis?.edge === "left" ? 2 : (root.axis?.edge === "right" ? 3 : (root.axis?.edge === "top" ? 0 : 1));
+                    return SettingsData.getBarBounds(menuWindow.screen, root.barThickness + root.barSpacing, barPosition, root.barConfig);
+                }
+
+                property real barX: barBounds.x
+                property real barY: barBounds.y
+                property real barWidth: barBounds.width
+                property real barHeight: barBounds.height
+
+                readonly property int barPosition: root.axis?.edge === "left" ? 2 : (root.axis?.edge === "right" ? 3 : (root.axis?.edge === "top" ? 0 : 1))
+                readonly property var adjacentBarInfo: menuRoot.parentScreen ? SettingsData.getAdjacentBarInfo(menuRoot.parentScreen, barPosition, root.barConfig) : ({
+                        "topBar": 0,
+                        "bottomBar": 0,
+                        "leftBar": 0,
+                        "rightBar": 0
+                    })
+                readonly property real effectiveBarSize: root.barThickness + root.barSpacing
+
+                readonly property real maskX: {
+                    const triggeringBarX = (barPosition === 2) ? effectiveBarSize : 0;
+                    const adjacentLeftBar = adjacentBarInfo?.leftBar ?? 0;
+                    return Math.max(triggeringBarX, adjacentLeftBar);
+                }
+
+                readonly property real maskY: {
+                    const triggeringBarY = (barPosition === 0) ? effectiveBarSize : 0;
+                    const adjacentTopBar = adjacentBarInfo?.topBar ?? 0;
+                    return Math.max(triggeringBarY, adjacentTopBar);
+                }
+
+                readonly property real maskWidth: {
+                    const triggeringBarRight = (barPosition === 3) ? effectiveBarSize : 0;
+                    const adjacentRightBar = adjacentBarInfo?.rightBar ?? 0;
+                    const rightExclusion = Math.max(triggeringBarRight, adjacentRightBar);
+                    return Math.max(100, width - maskX - rightExclusion);
+                }
+
+                readonly property real maskHeight: {
+                    const triggeringBarBottom = (barPosition === 1) ? effectiveBarSize : 0;
+                    const adjacentBottomBar = adjacentBarInfo?.bottomBar ?? 0;
+                    const bottomExclusion = Math.max(triggeringBarBottom, adjacentBottomBar);
+                    return Math.max(100, height - maskY - bottomExclusion);
+                }
+
+                mask: Region {
+                    item: Rectangle {
+                        x: menuWindow.maskX
+                        y: menuWindow.maskY
+                        width: menuWindow.maskWidth
+                        height: menuWindow.maskHeight
+                    }
+                }
+
+                onVisibleChanged: {
+                    if (visible) {
+                        updatePosition();
+                        root.menuOpen = false;
+                        PopoutManager.closeAllPopouts();
+                        ModalManager.closeAllModalsExcept(null);
+                    }
+                }
+
+                MouseArea {
+                    x: menuWindow.maskX
+                    y: menuWindow.maskY
+                    width: menuWindow.maskWidth
+                    height: menuWindow.maskHeight
+                    z: -1
+                    enabled: menuRoot.showMenu
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                    onClicked: mouse => {
+                        const clickX = mouse.x + menuWindow.maskX;
+                        const clickY = mouse.y + menuWindow.maskY;
+                        const outsideContent = clickX < trayMenuContainer.x || clickX > trayMenuContainer.x + trayMenuContainer.width || clickY < trayMenuContainer.y || clickY > trayMenuContainer.y + trayMenuContainer.height;
+
+                        if (!outsideContent)
+                            return;
+                        menuRoot.close();
+                    }
+                }
+
+                FocusScope {
+                    id: menuFocusScope
+                    anchors.fill: parent
+                    focus: true
+
+                    Keys.onEscapePressed: {
+                        if (entryStack.count > 0) {
+                            menuRoot.goBack();
+                        } else {
+                            menuRoot.close();
+                        }
+                    }
+                }
+
+                function updatePosition() {
+                    const targetItem = (typeof menuRoot !== "undefined" && menuRoot.anchorItem) ? menuRoot.anchorItem : root;
+
+                    const isFromOverflowMenu = targetItem.objectName === "overflowMenuContainer";
+
+                    if (isFromOverflowMenu) {
+                        if (menuRoot.isVertical) {
+                            const edge = menuRoot.axis?.edge;
+                            let targetX = edge === "left" ? root.barThickness + root.barSpacing + Theme.popupDistance : screen.width - (root.barThickness + root.barSpacing + Theme.popupDistance);
+                            const targetY = targetItem.y + targetItem.height / 2;
+                            anchorPos = Qt.point(targetX, targetY);
+                        } else {
+                            const targetX = targetItem.x + targetItem.width / 2;
+                            let targetY = menuRoot.isAtBottom ? screen.height - (root.barThickness + root.barSpacing + (barConfig?.bottomGap ?? 0) + Theme.popupDistance) : root.barThickness + root.barSpacing + (barConfig?.bottomGap ?? 0) + Theme.popupDistance;
+                            anchorPos = Qt.point(targetX, targetY);
+                        }
+                    } else {
+                        const globalPos = targetItem.mapToGlobal(0, 0);
+                        const screenX = screen.x || 0;
+                        const screenY = screen.y || 0;
+                        const relativeX = globalPos.x - screenX;
+                        const relativeY = globalPos.y - screenY;
+
+                        if (menuRoot.isVertical) {
+                            const edge = menuRoot.axis?.edge;
+                            let targetX = edge === "left" ? root.barThickness + root.barSpacing + Theme.popupDistance : screen.width - (root.barThickness + root.barSpacing + Theme.popupDistance);
+                            const adjustedY = relativeY + targetItem.height / 2 + root.minTooltipY;
+                            anchorPos = Qt.point(targetX, adjustedY);
+                        } else {
+                            let targetY = menuRoot.isAtBottom ? screen.height - (root.barThickness + root.barSpacing + (barConfig?.bottomGap ?? 0) + Theme.popupDistance) : root.barThickness + root.barSpacing + (barConfig?.bottomGap ?? 0) + Theme.popupDistance;
+                            anchorPos = Qt.point(relativeX + targetItem.width / 2, targetY);
+                        }
+                    }
+                }
+
+                Item {
+                    id: trayMenuContainer
+
+                    readonly property real rawWidth: Math.min(500, Math.max(250, menuColumn.implicitWidth + Theme.spacingS * 2))
+                    readonly property real rawHeight: Math.max(40, menuColumn.implicitHeight + Theme.spacingS * 2)
+
+                    readonly property real alignedWidth: Theme.px(rawWidth, menuWindow.dpr)
+                    readonly property real alignedHeight: Theme.px(rawHeight, menuWindow.dpr)
+
+                    width: alignedWidth
+                    height: alignedHeight
+
+                    x: Theme.snap((() => {
+                            if (menuRoot.isVertical) {
+                                const edge = menuRoot.axis?.edge;
+                                if (edge === "left") {
+                                    const targetX = menuWindow.anchorPos.x;
+                                    return Math.min(menuWindow.screen.width - alignedWidth - 10, targetX);
+                                } else {
+                                    const targetX = menuWindow.anchorPos.x - alignedWidth;
+                                    return Math.max(10, targetX);
+                                }
+                            } else {
+                                const left = 10;
+                                const right = menuWindow.width - alignedWidth - 10;
+                                const want = menuWindow.anchorPos.x - alignedWidth / 2;
+                                return Math.max(left, Math.min(right, want));
+                            }
+                        })(), menuWindow.dpr)
+
+                    y: Theme.snap((() => {
+                            if (menuRoot.isVertical) {
+                                const top = Math.max(menuWindow.barY, 10);
+                                const bottom = menuWindow.height - alignedHeight - 10;
+                                const want = menuWindow.anchorPos.y - alignedHeight / 2;
+                                return Math.max(top, Math.min(bottom, want));
+                            } else {
+                                if (menuRoot.isAtBottom) {
+                                    const targetY = menuWindow.anchorPos.y - alignedHeight;
+                                    return Math.max(10, targetY);
+                                } else {
+                                    const targetY = menuWindow.anchorPos.y;
+                                    return Math.min(menuWindow.screen.height - alignedHeight - 10, targetY);
+                                }
+                            }
+                        })(), menuWindow.dpr)
+
+                    property real shadowBlurPx: 10
+                    property real shadowSpreadPx: 0
+                    property real shadowBaseAlpha: 0.60
+                    readonly property real popupSurfaceAlpha: Theme.popupTransparency
+                    readonly property real effectiveShadowAlpha: Math.max(0, Math.min(1, shadowBaseAlpha * popupSurfaceAlpha))
+
+                    opacity: menuRoot.showMenu ? 1 : 0
+                    scale: menuRoot.showMenu ? 1 : 0.85
+
+                    Behavior on opacity {
+                        NumberAnimation {
+                            duration: Theme.mediumDuration
+                            easing.type: Theme.emphasizedEasing
+                        }
+                    }
+
+                    Behavior on scale {
+                        NumberAnimation {
+                            duration: Theme.mediumDuration
+                            easing.type: Theme.emphasizedEasing
+                        }
+                    }
+
+                    Item {
+                        id: menuBgShadowLayer
+                        anchors.fill: parent
+                        layer.enabled: !BlurService.enabled
+                        layer.smooth: true
+                        layer.textureSize: Qt.size(Math.round(width * menuWindow.dpr), Math.round(height * menuWindow.dpr))
+                        layer.textureMirroring: ShaderEffectSource.MirrorVertically
+
+                        readonly property int blurMax: 64
+
+                        layer.effect: MultiEffect {
+                            autoPaddingEnabled: true
+                            shadowEnabled: true
+                            blurEnabled: false
+                            maskEnabled: false
+                            shadowBlur: Math.max(0, Math.min(1, menuContainer.shadowBlurPx / menuBgShadowLayer.blurMax))
+                            shadowScale: 1 + (2 * menuContainer.shadowSpreadPx) / Math.max(1, Math.min(menuBgShadowLayer.width, menuBgShadowLayer.height))
+                            shadowColor: {
+                                const baseColor = Theme.isLightMode ? Qt.rgba(0, 0, 0, 1) : Theme.surfaceContainerHighest;
+                                return Theme.withAlpha(baseColor, menuContainer.effectiveShadowAlpha);
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            color: Theme.withAlpha(Theme.surfaceContainer, Theme.popupTransparency)
+                            radius: Theme.cornerRadius
+                            antialiasing: true
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        color: "transparent"
+                        radius: Theme.cornerRadius
+                        border.color: BlurService.borderColor
+                        border.width: BlurService.borderWidth
+                        z: 100
+                    }
+
+                    QsMenuAnchor {
+                        id: submenuHydrator
+                        anchor.window: menuWindow
+                    }
+
+                    QsMenuOpener {
+                        id: rootOpener
+                        menu: menuRoot.menuHandle
+                    }
+
+                    QsMenuOpener {
+                        id: subOpener
+                        menu: {
+                            const e = menuRoot.topEntry();
+                            return e ? (e.menu || e) : null;
+                        }
+                    }
+
+                    Column {
+                        id: menuColumn
+
+                        width: parent.width - Theme.spacingS * 2
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top
+                        anchors.topMargin: Theme.spacingS
+                        spacing: 1
+
+                        Rectangle {
+                            visible: entryStack.count === 0
+                            width: parent.width
+                            height: 28
+                            radius: Theme.cornerRadius
+                            color: visibilityToggleArea.containsMouse ? BlurService.hoverColor(Theme.widgetBaseHoverColor) : Theme.withAlpha(Theme.surfaceContainer, 0)
+
+                            StyledText {
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.spacingS
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: menuRoot.trayItem?.id || "Unknown"
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.surfaceTextMedium
+                                elide: Text.ElideMiddle
+                                width: parent.width - Theme.spacingS * 2 - 24
+                            }
+
+                            DankIcon {
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.spacingS
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: SessionData.isHiddenTrayId(root.getTrayItemKey(menuRoot.trayItem)) ? "visibility" : "visibility_off"
+                                size: 16
+                                color: Theme.widgetTextColor
+                            }
+
+                            MouseArea {
+                                id: visibilityToggleArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    const itemKey = root.getTrayItemKey(menuRoot.trayItem);
+                                    if (!itemKey)
+                                        return;
+                                    if (SessionData.isHiddenTrayId(itemKey)) {
+                                        SessionData.showTrayId(itemKey);
+                                    } else {
+                                        SessionData.hideTrayId(itemKey);
+                                    }
+                                    menuRoot.closeWithAction();
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            visible: entryStack.count === 0
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.2)
+                        }
+
+                        Rectangle {
+                            visible: entryStack.count > 0
+                            width: parent.width
+                            height: 28
+                            radius: Theme.cornerRadius
+                            color: backArea.containsMouse ? BlurService.hoverColor(Theme.widgetBaseHoverColor) : Theme.withAlpha(Theme.surfaceContainer, 0)
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.spacingS
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: Theme.spacingXS
+
+                                DankIcon {
+                                    name: "arrow_back"
+                                    size: 16
+                                    color: Theme.widgetTextColor
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                StyledText {
+                                    text: I18n.tr("Back")
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.widgetTextColor
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                            }
+
+                            MouseArea {
+                                id: backArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: menuRoot.goBack()
+                            }
+                        }
+
+                        Rectangle {
+                            visible: entryStack.count > 0
+                            width: parent.width
+                            height: 1
+                            color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.2)
+                        }
+
+                        Repeater {
+                            model: entryStack.count ? (subOpener.children ? subOpener.children : (menuRoot.topEntry()?.children || [])) : rootOpener.children
+
+                            Rectangle {
+                                property var menuEntry: modelData
+
+                                width: menuColumn.width
+                                height: menuEntry?.isSeparator ? 1 : 28
+                                radius: menuEntry?.isSeparator ? 0 : Theme.cornerRadius
+                                color: {
+                                    if (menuEntry?.isSeparator)
+                                        return Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.2);
+                                    return itemArea.containsMouse ? BlurService.hoverColor(Theme.widgetBaseHoverColor) : Theme.withAlpha(Theme.surfaceContainer, 0);
+                                }
+
+                                MouseArea {
+                                    id: itemArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    enabled: !menuEntry?.isSeparator && (menuEntry?.enabled !== false)
+                                    cursorShape: Qt.PointingHandCursor
+
+                                    onClicked: {
+                                        if (!menuEntry || menuEntry.isSeparator)
+                                            return;
+                                        if (menuEntry.hasChildren) {
+                                            menuRoot.showSubMenu(menuEntry);
+                                            return;
+                                        }
+
+                                        if (typeof menuEntry.activate === "function") {
+                                            menuEntry.activate();
+                                        } else if (typeof menuEntry.triggered === "function") {
+                                            menuEntry.triggered();
+                                        }
+                                        Qt.createQmlObject('import QtQuick; Timer { interval: 80; running: true; repeat: false; onTriggered: menuRoot.closeWithAction() }', menuRoot);
+                                    }
+                                }
+
+                                Row {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: Theme.spacingS
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: Theme.spacingS
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: Theme.spacingXS
+                                    visible: !menuEntry?.isSeparator
+
+                                    Rectangle {
+                                        width: 16
+                                        height: 16
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: menuEntry?.buttonType !== undefined && menuEntry.buttonType !== 0
+                                        radius: menuEntry?.buttonType === 2 ? 8 : 2
+                                        border.width: 1
+                                        border.color: Theme.outline
+                                        color: "transparent"
+
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: parent.width - 6
+                                            height: parent.height - 6
+                                            radius: parent.radius - 3
+                                            color: Theme.primary
+                                            visible: menuEntry?.checkState === 2
+                                        }
+
+                                        DankIcon {
+                                            anchors.centerIn: parent
+                                            name: "check"
+                                            size: 10
+                                            color: Theme.primaryText
+                                            visible: menuEntry?.buttonType === 1 && menuEntry?.checkState === 2
+                                        }
+                                    }
+
+                                    Item {
+                                        width: 16
+                                        height: 16
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: (menuEntry?.icon ?? "") !== ""
+
+                                        Image {
+                                            anchors.fill: parent
+                                            source: menuEntry?.icon || ""
+                                            sourceSize.width: 16
+                                            sourceSize.height: 16
+                                            fillMode: Image.PreserveAspectFit
+                                            smooth: true
+                                        }
+                                    }
+
+                                    StyledText {
+                                        text: menuEntry?.text || ""
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: (menuEntry?.enabled !== false) ? Theme.surfaceText : Theme.surfaceTextMedium
+                                        elide: Text.ElideRight
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.max(150, parent.width - 64)
+                                        wrapMode: Text.NoWrap
+                                    }
+
+                                    Item {
+                                        width: 16
+                                        height: 16
+                                        anchors.verticalCenter: parent.verticalCenter
+
+                                        DankIcon {
+                                            anchors.centerIn: parent
+                                            name: "chevron_right"
+                                            size: 14
+                                            color: Theme.widgetTextColor
+                                            visible: menuEntry?.hasChildren ?? false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function openContextMenu(entry, areaItem, mouse, anchorItem) {
+        if (!entry) return;
+
+        if (tooltipLoader.item) {
+            tooltipLoader.item.hide();
+        }
+        tooltipLoader.active = false;
+
+        if (entry.kind === "window") {
+            windowContextMenuLoader.active = true;
+            if (windowContextMenuLoader.item) {
+                windowContextMenuLoader.item.currentWindow = entry.windows.length > 0 ? entry.windows[0] : null;
+                windowContextMenuLoader.item.triggerBarConfig = root.barConfig;
+                windowContextMenuLoader.item.triggerBarPosition = root.axis?.edge === "left" ? 2 : (root.axis?.edge === "right" ? 3 : (root.axis?.edge === "top" ? 0 : 1));
+                windowContextMenuLoader.item.triggerBarThickness = root.barThickness;
+                windowContextMenuLoader.item.triggerBarSpacing = root.barSpacing;
+
+                if (root.isVertical) {
+                    const globalPos = areaItem.mapToGlobal(areaItem.width / 2, areaItem.height / 2);
+                    const screenX = root.parentScreen ? root.parentScreen.x : 0;
+                    const screenY = root.parentScreen ? root.parentScreen.y : 0;
+                    const relativeY = globalPos.y - screenY;
+                    const adjustedY = relativeY + root.minTooltipY;
+                    const xPos = root.axis?.edge === "left" ? (root.barThickness + root.barSpacing + Theme.spacingXS) : ((root.parentScreen?.width ?? Screen.width) - root.barThickness - root.barSpacing - Theme.spacingXS);
+                    windowContextMenuLoader.item.showAt(xPos, adjustedY, true, root.axis?.edge);
+                } else {
+                    const globalPos = areaItem.mapToGlobal(areaItem.width / 2, 0);
+                    const screenX = root.parentScreen ? root.parentScreen.x : 0;
+                    const relativeX = globalPos.x - screenX;
+                    const screenHeight = root.parentScreen ? root.parentScreen.height : Screen.height;
+                    const isBottom = root.axis?.edge === "bottom";
+                    const yPos = isBottom ? (screenHeight - root.barThickness - root.barSpacing - 32 - Theme.spacingXS) : (root.barThickness + root.barSpacing + Theme.spacingXS);
+                    windowContextMenuLoader.item.showAt(relativeX, yPos, false, root.axis?.edge);
+                }
+            }
+        } else if (entry.kind === "tray" || entry.kind === "input") {
+            const trayItem = entry.trayItem;
+            if (!trayItem) return;
+
+            if (!trayItem.hasMenu) {
+                const gp = areaItem.mapToGlobal(mouse.x, mouse.y);
+                root.callContextMenuFallback(trayItem.id, Math.round(gp.x), Math.round(gp.y));
+                return;
+            }
+
+            root.menuOpen = false;
+            root.showForTrayItem(trayItem, anchorItem, root.parentScreen, root.isAtBottom, root.isVertical, root.axis);
+        }
+    }
+
+    function showForTrayItem(item, anchor, screen, atBottom, vertical, axisObj) {
+        if (!screen)
+            return;
+        if (root.currentTrayMenu) {
+            root.currentTrayMenu.showMenu = false;
+            root.currentTrayMenu.destroy();
+            root.currentTrayMenu = null;
+        }
+
+        PopoutManager.closeAllPopouts();
+        ModalManager.closeAllModalsExcept(null);
+
+        root.currentTrayMenu = trayMenuComponent.createObject(null);
+        if (!root.currentTrayMenu)
+            return;
+        root.currentTrayMenu.showForTrayItem(item, anchor, screen, atBottom, vertical ?? false, axisObj);
+    }
+
+    function callContextMenuFallback(trayItemId, globalX, globalY) {
+        const script = ['ITEMS=$(dbus-send --session --print-reply --dest=org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.freedesktop.DBus.Properties.Get string:org.kde.StatusNotifierWatcher string:RegisteredStatusNotifierItems 2>/dev/null)', 'while IFS= read -r line; do', '  line="${line#*\\\"}"', '  line="${line%\\\"*}"', '  [ -z "$line" ] && continue', '  BUS="${line%%/*}"', '  OBJ="/${line#*/}"', '  ID=$(dbus-send --session --print-reply --dest="$BUS" "$OBJ" org.freedesktop.DBus.Properties.Get string:org.kde.StatusNotifierItem string:Id 2>/dev/null | grep -oP "(?<=\\\")(.*?)(?=\\\")" | tail -1)', '  if [ "$ID" = "$1" ]; then', '    dbus-send --session --type=method_call --dest="$BUS" "$OBJ" org.kde.StatusNotifierItem.ContextMenu int32:"$2" int32:"$3"', '    exit 0', '  fi', 'done <<< "$ITEMS"',].join("\n");
+        Quickshell.execDetached(["bash", "-c", script, "_", trayItemId, String(globalX), String(globalY)]);
     }
 
     function cleanText(value) {
