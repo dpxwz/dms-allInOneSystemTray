@@ -1,0 +1,16 @@
+{
+  "id": "unifiedAppTray",
+  "name": "Unified App Tray",
+  "description": "A unified DankBar widget for tray apps, open windows, and input method switching.",
+  "version": "1.0.0",
+  "author": "dpxwz",
+  "type": "widget",
+  "capabilities": [
+    "dankbar-widget"
+  ],
+  "component": "./UnifiedAppTrayWidget.qml",
+  "icon": "apps",
+  "permissions": [
+    "process"
+  ]
+}
